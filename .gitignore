@@ -1,0 +1,7 @@
+node_modules/
+dist/
+*.log
+.env
+# never commit token store or secrets
+tokens.json
+.xero-mcp-id/
