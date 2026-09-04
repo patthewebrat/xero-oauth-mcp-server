@@ -1,8 +1,10 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { accountingApi, resolveTenant } from "../xero.js";
-import { readTool, writeTool, text } from "../util.js";
-import { DEFAULT_ORG } from "../config.js";
+import { readTool, writeTool, text, describeError } from "../util.js";
+import { DEFAULT_ORG, PDF_DIR } from "../config.js";
+import { access, mkdir, writeFile } from "node:fs/promises";
+import { dirname, extname, join, resolve as resolvePath } from "node:path";
 
 const orgArg = {
   org: z
@@ -40,6 +42,36 @@ function slimInvoice(i: any) {
     currencyCode: i.currencyCode,
     reference: i.reference,
   };
+}
+
+/** Make an invoice number safe to use as a filename. */
+function safeFileName(name: string): string {
+  return name.replace(/[^A-Za-z0-9._-]+/g, "_");
+}
+
+/** Fetch one invoice PDF from Xero as a Buffer. */
+async function fetchInvoicePdf(
+  api: Awaited<ReturnType<typeof accountingApi>>,
+  tenantId: string,
+  invoiceId: string,
+): Promise<Buffer> {
+  const res = await api.getInvoiceAsPdf(tenantId, invoiceId);
+  const pdf = Buffer.isBuffer(res.body)
+    ? res.body
+    : Buffer.from(res.body as unknown as ArrayBuffer);
+  if (!pdf.length) {
+    throw new Error("Xero returned an empty PDF.");
+  }
+  return pdf;
+}
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function xeroDate(d: Date): string {
@@ -101,6 +133,206 @@ export function registerInvoiceTools(server: McpServer) {
         : await api.getInvoices(tenant.tenantId, undefined, undefined, undefined,
             undefined, [invoiceNumber!]);
       return text(res.body.invoices?.[0] ?? {});
+    },
+  );
+
+  readTool(
+    server,
+    "get_invoice_pdf",
+    "Download an invoice as a PDF and save it to disk. Returns the file path.",
+    {
+      ...orgArg,
+      invoiceId: z.string().optional().describe("The Xero invoiceID (GUID)."),
+      invoiceNumber: z.string().optional().describe("The invoice number, e.g. INV-0042."),
+      outputPath: z
+        .string()
+        .optional()
+        .describe(
+          `A .pdf file path, or a directory to write into. Defaults to ${PDF_DIR}. ` +
+            "The file is named after the invoice number.",
+        ),
+      overwrite: z
+        .boolean()
+        .optional()
+        .describe("Replace an existing file. Defaults to false."),
+    },
+    async ({ org, invoiceId, invoiceNumber, outputPath, overwrite }) => {
+      if (!invoiceId && !invoiceNumber) {
+        throw new Error("Provide invoiceId or invoiceNumber.");
+      }
+      const tenant = await resolveTenant(org);
+      const api = await accountingApi();
+
+      // The caller named the exact file, so we never need the invoice number.
+      const namedFile =
+        !!outputPath && extname(outputPath).toLowerCase() === ".pdf";
+
+      let id = invoiceId;
+      let number = invoiceNumber;
+      if (!id || (!number && !namedFile)) {
+        const res = id
+          ? await api.getInvoice(tenant.tenantId, id)
+          : await api.getInvoices(tenant.tenantId, undefined, undefined, undefined,
+              undefined, [number!]);
+        const found = res.body.invoices?.[0];
+        if (!found?.invoiceID) {
+          throw new Error(
+            `No invoice matches ${id ?? number} in ${tenant.tenantName}.`,
+          );
+        }
+        id = found.invoiceID;
+        number = found.invoiceNumber ?? found.invoiceID;
+      }
+
+      const target = namedFile
+        ? resolvePath(outputPath!)
+        : join(
+            resolvePath(outputPath ?? PDF_DIR),
+            `${safeFileName(number ?? id!)}.pdf`,
+          );
+
+      if (!overwrite && (await exists(target))) {
+        throw new Error(
+          `${target} already exists. Pass overwrite: true to replace it.`,
+        );
+      }
+
+      const pdf = await fetchInvoicePdf(api, tenant.tenantId, id!);
+
+      await mkdir(dirname(target), { recursive: true });
+      await writeFile(target, pdf);
+
+      return text({
+        org: tenant.tenantName,
+        invoiceID: id,
+        invoiceNumber: number,
+        path: target,
+        bytes: pdf.length,
+      });
+    },
+  );
+
+  readTool(
+    server,
+    "download_invoice_pdfs",
+    "Download PDFs for many invoices at once. Defaults to every outstanding sales " +
+      "invoice: AUTHORISED, with an amount still due, whether or not it is overdue.",
+    {
+      ...orgArg,
+      invoiceNumbers: z
+        .array(z.string())
+        .optional()
+        .describe("Download these invoice numbers only. Overrides the filters below."),
+      invoiceIds: z
+        .array(z.string())
+        .optional()
+        .describe("Download these invoiceIDs only. Overrides the filters below."),
+      type: z
+        .enum(["ACCREC", "ACCPAY"])
+        .optional()
+        .describe("ACCREC=sales invoices (default), ACCPAY=bills."),
+      overdueOnly: z
+        .boolean()
+        .optional()
+        .describe("Narrow to invoices past their due date. Defaults to false."),
+      where: z
+        .string()
+        .optional()
+        .describe("Raw Xero filter expression. Replaces the built-in filter."),
+      outputDir: z
+        .string()
+        .optional()
+        .describe(`Directory to write into. Defaults to ${PDF_DIR}.`),
+      overwrite: z
+        .boolean()
+        .optional()
+        .describe("Replace files that already exist. Defaults to false, which skips them."),
+      limit: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe("Maximum invoices to download. Defaults to 100."),
+    },
+    async ({ org, invoiceNumbers, invoiceIds, type, overdueOnly, where, outputDir, overwrite, limit }) => {
+      const tenant = await resolveTenant(org);
+      const api = await accountingApi();
+      const max = limit ?? 100;
+      const picked = !!invoiceIds?.length || !!invoiceNumbers?.length;
+
+      let filter: string | undefined;
+      if (!picked) {
+        if (where) {
+          filter = where;
+        } else {
+          filter =
+            `Type=="${type ?? "ACCREC"}" AND Status=="AUTHORISED" AND AmountDue>0` +
+            (overdueOnly ? ` AND DueDate<${xeroDate(new Date())}` : "");
+        }
+      }
+
+      // Xero pages at 100 invoices. Keep asking until we hit the limit or run out.
+      const found: any[] = [];
+      for (let page = 1; found.length < max; page++) {
+        const res = await api.getInvoices(
+          tenant.tenantId,
+          undefined, // ifModifiedSince
+          filter,
+          "DueDate ASC",
+          invoiceIds,
+          invoiceNumbers,
+          undefined, // contactIDs
+          undefined, // statuses
+          page,
+        );
+        const batch = res.body.invoices ?? [];
+        found.push(...batch);
+        if (batch.length < 100) break;
+      }
+
+      const wanted = found.slice(0, max);
+      const dir = resolvePath(outputDir ?? PDF_DIR);
+      await mkdir(dir, { recursive: true });
+
+      const downloaded: any[] = [];
+      const skipped: any[] = [];
+      const failed: any[] = [];
+
+      // One at a time: Xero rate-limits concurrent calls hard.
+      for (const inv of wanted) {
+        const number = inv.invoiceNumber ?? inv.invoiceID;
+        const target = join(dir, `${safeFileName(number)}.pdf`);
+        try {
+          if (!overwrite && (await exists(target))) {
+            skipped.push({ invoiceNumber: number, path: target, reason: "file exists" });
+            continue;
+          }
+          const pdf = await fetchInvoicePdf(api, tenant.tenantId, inv.invoiceID!);
+          await writeFile(target, pdf);
+          downloaded.push({
+            invoiceNumber: number,
+            contact: inv.contact?.name,
+            amountDue: inv.amountDue,
+            path: target,
+            bytes: pdf.length,
+          });
+        } catch (err) {
+          failed.push({ invoiceNumber: number, error: describeError(err) });
+        }
+      }
+
+      return text({
+        org: tenant.tenantName,
+        directory: dir,
+        matched: found.length,
+        downloaded: downloaded.length,
+        skipped: skipped.length,
+        failed: failed.length,
+        totalDue: downloaded.reduce((sum, d) => sum + (d.amountDue ?? 0), 0),
+        files: downloaded,
+        ...(skipped.length ? { skippedFiles: skipped } : {}),
+        ...(failed.length ? { failures: failed } : {}),
+      });
     },
   );
 

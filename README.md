@@ -8,7 +8,8 @@ organisations (tenants)** — every tool takes an optional `org` argument.
 ## Capabilities
 
 - **Contacts:** `list_contacts`, `get_contact`, `create_contact`, `update_contact`
-- **Invoices:** `list_invoices`, `get_invoice`, `create_invoice`, `update_invoice`,
+- **Invoices:** `list_invoices`, `get_invoice`, `get_invoice_pdf`,
+  `download_invoice_pdfs`, `create_invoice`, `update_invoice`,
   `list_overdue_invoices`, `list_recurring_invoices`
 - **Utility:** `list_organisations`, `list_accounts`
 
@@ -69,6 +70,7 @@ claude mcp add xero -s user \
 | `XERO_DEFAULT_ORG` | first org | Org used when a tool omits `org` (alias/tenantId/name) |
 | `XERO_ORG_ALIASES` | `{}` | JSON map of friendly alias → tenantId |
 | `XERO_REDIRECT_PORT` | `49831` | Local callback port (must match the app's redirect URI) |
+| `XERO_PDF_DIR` | `~/Downloads` | Where the PDF tools save files when no path is given |
 | `XERO_READONLY` | unset | When `true`, all write tools refuse |
 | `XERO_TOKEN_DIR` | `~/.xero-mcp-id` | Where the token store lives |
 

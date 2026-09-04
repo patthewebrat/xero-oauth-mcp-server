@@ -37,6 +37,9 @@ export const TOKEN_DIR =
   process.env.XERO_TOKEN_DIR ?? join(homedir(), ".xero-mcp-id");
 export const TOKEN_PATH = join(TOKEN_DIR, "tokens.json");
 
+/** Where the invoice PDF tools write files when the caller gives no path. */
+export const PDF_DIR = process.env.XERO_PDF_DIR ?? join(homedir(), "Downloads");
+
 /** Default org when a tool call omits `org`. Empty => first connected tenant. */
 export const DEFAULT_ORG = (process.env.XERO_DEFAULT_ORG ?? "").trim().toLowerCase();
 
